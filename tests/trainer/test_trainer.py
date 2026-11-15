@@ -26,6 +26,7 @@ import datasets
 import numpy as np
 import pytest
 import torch
+from parameterized import parameterized
 from torch import nn
 
 from transformers import (
@@ -138,6 +139,181 @@ class TrainerMixedPrecisionTest(TestCasePlus, TrainerIntegrationCommon):
             trainer = get_regression_trainer(learning_rate=0.1, tf32=True, output_dir=tmp_dir)
             trainer.train()
             self.check_trained_model(trainer.model)
+
+
+# ---------------------------------------------------------------------------
+# Default dtype tests
+# ---------------------------------------------------------------------------
+
+
+@require_torch
+class TrainerDefaultDtypeTest(TestCasePlus):
+    """
+    A half-precision checkpoint loaded without an explicit `dtype` must be trained with float32 master weights, while an
+    explicit `dtype` is respected (#50581).
+    """
+
+    def setUp(self):
+        super().setUp()
+        logging.warning_once.cache_clear()
+        self.dataset = [{"input_ids": [1, 2, 3, 4, 5, 6], "labels": [1, 2, 3, 4, 5, 6]}] * 8
+
+    def save_checkpoint(self, dtype=torch.bfloat16):
+        config = LlamaConfig(
+            vocab_size=100, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4
+        )
+        torch.manual_seed(0)
+        checkpoint = self.get_auto_remove_tmp_dir()
+        LlamaForCausalLM(config).to(dtype).save_pretrained(checkpoint)
+        return checkpoint
+
+    def get_trainer(self, model, **kwargs):
+        kwargs = {
+            "output_dir": self.get_auto_remove_tmp_dir(),
+            "max_steps": 3,
+            "learning_rate": 2e-5,
+            "logging_steps": 1,
+            "per_device_train_batch_size": 2,
+            "save_strategy": "no",
+            "report_to": "none",
+            "use_cpu": True,
+            **kwargs,
+        }
+        args = TrainingArguments(**kwargs)
+        return Trainer(model=model, args=args, train_dataset=self.dataset, data_collator=default_data_collator)
+
+    def train(self, model, **kwargs):
+        logger = logging.get_logger("transformers.trainer")
+        with LoggingLevel(logging.WARNING), CaptureLogger(logger) as cl:
+            trainer = self.get_trainer(model, **kwargs)
+            trainer.train()
+        return trainer, cl.out
+
+    def test_marker_set_only_when_dtype_defaulted(self):
+        checkpoint = self.save_checkpoint()
+        self.assertTrue(LlamaForCausalLM.from_pretrained(checkpoint)._loaded_with_default_dtype)
+        for dtype in (torch.bfloat16, torch.float32, "auto"):
+            model = LlamaForCausalLM.from_pretrained(checkpoint, dtype=dtype)
+            self.assertFalse(model._loaded_with_default_dtype)
+
+    @parameterized.expand([({},), ({"bf16": True},), ({"activation_checkpointing": True},)])
+    def test_default_load_trains_like_float32_load(self, kwargs):
+        # Every bf16 value is exact in float32, so the upcast model must train bit for bit like a float32 load.
+        checkpoint = self.save_checkpoint()
+        model = LlamaForCausalLM.from_pretrained(checkpoint)
+        self.assertEqual(model.dtype, torch.bfloat16)
+        trainer, logs = self.train(model, **kwargs)
+        self.assertIn("casting", logs)
+        reference = LlamaForCausalLM.from_pretrained(checkpoint, dtype=torch.float32)
+        reference_trainer, _ = self.train(reference, **kwargs)
+
+        losses = [log["loss"] for log in trainer.state.log_history if "loss" in log]
+        reference_losses = [log["loss"] for log in reference_trainer.state.log_history if "loss" in log]
+        self.assertEqual(losses, reference_losses)
+        for (name, param), reference_param in zip(model.named_parameters(), reference.parameters()):
+            self.assertEqual(param.dtype, torch.float32, name)
+            torch.testing.assert_close(param, reference_param, rtol=0, atol=0, msg=name)
+
+    def test_explicit_half_dtype_is_respected(self):
+        checkpoint = self.save_checkpoint()
+        model = LlamaForCausalLM.from_pretrained(checkpoint, dtype=torch.bfloat16)
+        _, logs = self.train(model)
+        self.assertNotIn("casting", logs)
+        self.assertTrue(all(param.dtype == torch.bfloat16 for param in model.parameters()))
+
+    def test_frozen_params_are_not_upcast(self):
+        checkpoint = self.save_checkpoint()
+        model = LlamaForCausalLM.from_pretrained(checkpoint)
+        model.model.embed_tokens.requires_grad_(False)
+        self.train(model)
+        self.assertEqual(model.model.embed_tokens.weight.dtype, torch.bfloat16)
+        self.assertEqual(model.model.layers[0].self_attn.q_proj.weight.dtype, torch.float32)
+
+    def test_wrapped_model_is_upcast(self):
+        # Libraries such as sentence-transformers keep the loaded model as a submodule of their own module.
+        class Wrapper(nn.Module):
+            def __init__(self, model):
+                super().__init__()
+                self.model = model
+
+            def forward(self, input_ids, labels):
+                return self.model(input_ids=input_ids, labels=labels)
+
+        model = LlamaForCausalLM.from_pretrained(self.save_checkpoint())
+        self.train(Wrapper(model))
+        self.assertTrue(all(param.dtype == torch.float32 for param in model.parameters()))
+
+    @require_peft
+    def test_peft_base_model_stays_half(self):
+        from peft import LoraConfig, get_peft_model
+
+        model = LlamaForCausalLM.from_pretrained(self.save_checkpoint())
+        model = get_peft_model(model, LoraConfig(r=4, target_modules=["q_proj", "v_proj"]))
+        self.train(model)
+        for name, param in model.named_parameters():
+            self.assertEqual(param.dtype, torch.float32 if param.requires_grad else torch.bfloat16, name)
+
+    def test_upcast_before_any_optimizer_step(self):
+        # An optimizer passed to `Trainer`, or built by an overridden `create_optimizer`, holds the same parameter
+        # objects, so it updates the float32 weights and keeps float32 states.
+        class CustomOptimizerTrainer(Trainer):
+            def create_optimizer(self, model=None):
+                assert all(param.dtype == torch.float32 for param in self.model.parameters())
+                self.optimizer = torch.optim.SGD(self.model.parameters(), lr=0.1)
+                return self.optimizer
+
+        model = LlamaForCausalLM.from_pretrained(self.save_checkpoint())
+        args = TrainingArguments(self.get_auto_remove_tmp_dir(), max_steps=1, report_to="none", use_cpu=True)
+        CustomOptimizerTrainer(
+            model=model, args=args, train_dataset=self.dataset, data_collator=default_data_collator
+        ).train()
+
+        model = LlamaForCausalLM.from_pretrained(self.save_checkpoint())
+        optimizer = torch.optim.AdamW(model.parameters())
+        Trainer(
+            model=model,
+            args=args,
+            train_dataset=self.dataset,
+            data_collator=default_data_collator,
+            optimizers=(optimizer, None),
+        ).train()
+        for param in model.parameters():
+            self.assertEqual(param.dtype, torch.float32)
+            self.assertEqual(optimizer.state[param]["exp_avg_sq"].dtype, torch.float32)
+
+    def test_fp16_optimizer_states_do_not_underflow(self):
+        # In fp16, (1 - beta2) * g**2 underflows to 0 for |g| below ~8e-3, so `exp_avg_sq` is 0 where `exp_avg` is not
+        # and the step becomes lr * m / eps. With float32 master weights the states are float32.
+        checkpoint = self.save_checkpoint(torch.float16)
+        for dtype, expect_underflow in ((torch.float16, True), (None, False)):
+            model = LlamaForCausalLM.from_pretrained(checkpoint, **({"dtype": dtype} if dtype else {}))
+            trainer, _ = self.train(model, max_steps=1, optim="adamw_torch")
+            states = trainer.optimizer.state.values()
+            underflow = sum(((s["exp_avg_sq"] == 0) & (s["exp_avg"] != 0)).sum().item() for s in states)
+            self.assertEqual(underflow > 0, expect_underflow)
+
+    def test_resume_from_checkpoint_keeps_float32_weights(self):
+        checkpoint = self.save_checkpoint()
+        model = LlamaForCausalLM.from_pretrained(checkpoint)
+        trainer, _ = self.train(model, max_steps=4, save_strategy="steps", save_steps=2)
+
+        # Resume into a fresh default load: the saved float32 weights must not be rounded into bf16 parameters.
+        resumed = LlamaForCausalLM.from_pretrained(checkpoint)
+        resumed_trainer = self.get_trainer(
+            resumed, max_steps=4, save_strategy="steps", save_steps=2, output_dir=trainer.args.output_dir
+        )
+        resumed_trainer.train(resume_from_checkpoint=f"{trainer.args.output_dir}/checkpoint-2")
+        for (name, param), resumed_param in zip(model.named_parameters(), resumed.parameters()):
+            torch.testing.assert_close(resumed_param, param, rtol=0, atol=0, msg=name)
+
+    def test_deepspeed_and_fsdp_are_left_alone(self):
+        # Under mixed precision, the DeepSpeed and FSDP integrations keep their own float32 copy of the weights.
+        for flag in ("is_deepspeed_enabled", "is_fsdp_enabled", "is_fsdp_xla_enabled"):
+            model = LlamaForCausalLM.from_pretrained(self.save_checkpoint())
+            trainer = self.get_trainer(model)
+            setattr(trainer, flag, True)
+            trainer._upcast_default_dtype_params()
+            self.assertTrue(all(param.dtype == torch.bfloat16 for param in model.parameters()), flag)
 
 
 # ---------------------------------------------------------------------------

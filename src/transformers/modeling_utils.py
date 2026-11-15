@@ -4184,6 +4184,9 @@ class PreTrainedModel(
         # For BC on torch_dtype argument
         if torch_dtype is not None:
             dtype = dtype if dtype is not None else torch_dtype
+        # Recorded on the model below: `Trainer` gives half-precision weights loaded without an explicit `dtype` float32
+        # master weights before training, see `Trainer._upcast_default_dtype_params`
+        dtype_was_defaulted = dtype is None
         if dtype is None:
             dtype = "auto"
 
@@ -4481,6 +4484,8 @@ class PreTrainedModel(
                 load_config=load_config,
                 adapter_kwargs=adapter_kwargs,
             )
+
+        model._loaded_with_default_dtype = dtype_was_defaulted
 
         if output_loading_info:
             return model, loading_info.to_dict()

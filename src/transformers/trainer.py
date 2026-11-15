@@ -1550,6 +1550,9 @@ class Trainer:
             else:
                 DebugUnderflowOverflow(self.model)
 
+        # Before the checkpoint is loaded, so resumed float32 weights are not rounded into half-precision parameters
+        self._upcast_default_dtype_params()
+
         # Load potential model checkpoint
         if isinstance(resume_from_checkpoint, bool) and resume_from_checkpoint:
             resume_from_checkpoint = get_last_checkpoint(args.output_dir)
@@ -1711,6 +1714,48 @@ class Trainer:
         self.state.init_training_references(self, max_steps, num_train_epochs, trial)
 
         return epochs_trained, steps_trained_in_current_epoch
+
+    def _upcast_default_dtype_params(self):
+        """
+        Give trainable half-precision parameters float32 master weights when their dtype was not chosen by the user.
+
+        Since v5, `from_pretrained` loads a checkpoint in its stored dtype when no `dtype` is passed, so a bf16 or fp16
+        checkpoint reaches the optimizer as half-precision parameters with no float32 copy. AdamW then applies its
+        updates in half precision, where an update smaller than half the spacing of representable values around a
+        weight rounds back to the old weight, and fp16 optimizer states underflow (#50581). This casts the trainable
+        bf16/fp16 parameters of every submodule that `from_pretrained` loaded with the default `dtype` to float32, in
+        place, before the optimizer or a resumed checkpoint touches them. Optimizer states follow the parameter
+        dtype, so they are float32 too, and with `bf16=True`/`fp16=True` training becomes regular mixed precision.
+
+        Left untouched: models loaded with an explicit `dtype` (including `dtype="auto"`), frozen parameters (e.g. the
+        base model under a PEFT adapter), parameters that are not plain tensors (quantized weights, DTensors) or live
+        on the meta device, and DeepSpeed and FSDP runs, whose integrations keep float32 master weights themselves
+        under mixed precision.
+        """
+        if self.is_deepspeed_enabled or self.is_fsdp_enabled or self.is_fsdp_xla_enabled:
+            return
+        params = {
+            id(param): param
+            for module in self.model.modules()
+            if getattr(module, "_loaded_with_default_dtype", False)
+            for param in module.parameters()
+            if param.requires_grad
+            and param.dtype in (torch.float16, torch.bfloat16)
+            and type(param.data) is torch.Tensor
+            and param.device.type != "meta"
+        }
+        if not params:
+            return
+        num_elements = sum(param.numel() for param in params.values())
+        logger.warning_once(
+            f"Trainer is casting {len(params)} trainable parameters ({num_elements:,} elements) from half precision to "
+            "float32, because the model was loaded without an explicit `dtype` and pure half-precision training loses "
+            "most small updates to rounding. This doubles the memory of these parameters and of their gradients and "
+            "optimizer states. Pass `bf16=True` or `fp16=True` for mixed-precision compute. To train in half "
+            "precision instead, load the model with an explicit dtype, e.g. `from_pretrained(..., dtype=torch.bfloat16)`."
+        )
+        for param in params.values():
+            param.data = param.data.float()
 
     def _prepare_for_training(self, max_steps, train_dataloader, resume_from_checkpoint):
         """Wrap model, create optimizer and scheduler, and run accelerator.prepare. Returns (model, train_dataloader)."""
