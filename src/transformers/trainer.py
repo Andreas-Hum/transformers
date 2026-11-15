@@ -1731,20 +1731,38 @@ class Trainer:
         base model under a PEFT adapter), parameters that are not plain tensors (quantized weights, DTensors) or live
         on the meta device, and DeepSpeed and FSDP runs, whose integrations keep float32 master weights themselves
         under mixed precision.
+
+        Without autocast (`bf16=False` and `fp16=False`), the upcast is skipped with a warning when the model also has
+        frozen half-precision parameters, as in head-only fine-tuning: the frozen layers would then meet float32
+        weights or activations in a matmul. Under autocast, matmuls cast their operands, so the upcast applies.
         """
         if self.is_deepspeed_enabled or self.is_fsdp_enabled or self.is_fsdp_xla_enabled:
             return
+        half = (torch.float16, torch.bfloat16)
+        loaded = [module for module in self.model.modules() if getattr(module, "_loaded_with_default_dtype", False)]
         params = {
             id(param): param
-            for module in self.model.modules()
-            if getattr(module, "_loaded_with_default_dtype", False)
+            for module in loaded
             for param in module.parameters()
             if param.requires_grad
-            and param.dtype in (torch.float16, torch.bfloat16)
+            and param.dtype in half
             and type(param.data) is torch.Tensor
             and param.device.type != "meta"
         }
         if not params:
+            return
+        # Without autocast, a matmul refuses operands of different dtypes, so upcasting only the trainable parameters
+        # next to frozen half-precision ones (e.g. a frozen body feeding a trainable head) breaks the forward pass.
+        if self.args.mixed_precision == "no" and any(
+            not param.requires_grad and param.dtype in half for module in loaded for param in module.parameters()
+        ):
+            logger.warning_once(
+                "Trainer is training half-precision parameters without float32 master weights, so most small updates "
+                "are lost to rounding. The model was loaded without an explicit `dtype` and also has frozen "
+                "half-precision parameters, and upcasting only the trainable ones would mix dtypes in the forward "
+                "pass, which fails without autocast. Pass `bf16=True` or `fp16=True` to upcast them under autocast, "
+                "or load the model with `dtype=torch.float32`."
+            )
             return
         num_elements = sum(param.numel() for param in params.values())
         logger.warning_once(

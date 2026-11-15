@@ -42,6 +42,8 @@ from transformers import (
     EarlyStoppingCallback,
     GPT2Config,
     GPT2LMHeadModel,
+    GPTNeoXConfig,
+    GPTNeoXForCausalLM,
     IntervalStrategy,
     LlamaConfig,
     LlamaForCausalLM,
@@ -203,7 +205,7 @@ class TrainerDefaultDtypeTest(TestCasePlus):
         model = LlamaForCausalLM.from_pretrained(checkpoint)
         self.assertEqual(model.dtype, torch.bfloat16)
         trainer, logs = self.train(model, **kwargs)
-        self.assertIn("casting", logs)
+        self.assertIn("Trainer is casting", logs)
         reference = LlamaForCausalLM.from_pretrained(checkpoint, dtype=torch.float32)
         reference_trainer, _ = self.train(reference, **kwargs)
 
@@ -218,16 +220,47 @@ class TrainerDefaultDtypeTest(TestCasePlus):
         checkpoint = self.save_checkpoint()
         model = LlamaForCausalLM.from_pretrained(checkpoint, dtype=torch.bfloat16)
         _, logs = self.train(model)
-        self.assertNotIn("casting", logs)
+        self.assertNotIn("Trainer is casting", logs)
         self.assertTrue(all(param.dtype == torch.bfloat16 for param in model.parameters()))
 
     def test_frozen_params_are_not_upcast(self):
         checkpoint = self.save_checkpoint()
         model = LlamaForCausalLM.from_pretrained(checkpoint)
         model.model.embed_tokens.requires_grad_(False)
-        self.train(model)
+        self.train(model, bf16=True)
         self.assertEqual(model.model.embed_tokens.weight.dtype, torch.bfloat16)
         self.assertEqual(model.model.layers[0].self_attn.q_proj.weight.dtype, torch.float32)
+
+    def test_head_only_without_autocast_keeps_loaded_dtype(self):
+        # A frozen bf16 body would feed bf16 activations into an upcast float32 head, which `F.linear` refuses.
+        model = LlamaForCausalLM.from_pretrained(self.save_checkpoint())
+        model.requires_grad_(False)
+        model.lm_head.requires_grad_(True)
+        _, logs = self.train(model)
+        self.assertIn("without float32 master weights", logs)
+        self.assertTrue(all(param.dtype == torch.bfloat16 for param in model.parameters()))
+
+    def test_head_only_with_autocast_upcasts_head(self):
+        model = LlamaForCausalLM.from_pretrained(self.save_checkpoint())
+        model.requires_grad_(False)
+        model.lm_head.requires_grad_(True)
+        _, logs = self.train(model, bf16=True)
+        self.assertIn("Trainer is casting", logs)
+        self.assertEqual(model.lm_head.weight.dtype, torch.float32)
+        self.assertEqual(model.model.layers[0].self_attn.q_proj.weight.dtype, torch.bfloat16)
+
+    def test_frozen_embeddings_without_autocast_keep_loaded_dtype(self):
+        # GPT-NeoX feeds the embeddings through a LayerNorm that returns its input dtype, so a frozen bf16 embedding
+        # would reach a float32 linear layer.
+        config = GPTNeoXConfig(
+            vocab_size=100, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4
+        )
+        checkpoint = self.get_auto_remove_tmp_dir()
+        GPTNeoXForCausalLM(config).to(torch.bfloat16).save_pretrained(checkpoint)
+        model = GPTNeoXForCausalLM.from_pretrained(checkpoint)
+        model.get_input_embeddings().requires_grad_(False)
+        self.train(model)
+        self.assertTrue(all(param.dtype == torch.bfloat16 for param in model.parameters()))
 
     def test_wrapped_model_is_upcast(self):
         # Libraries such as sentence-transformers keep the loaded model as a submodule of their own module.
