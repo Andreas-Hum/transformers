@@ -83,13 +83,13 @@ data_collator = DataCollatorForLanguageModeling(tokenizer, mlm=False)
 
 Load a pretrained checkpoint to fine-tune (see the [Loading models](./models) guide for more details about loading models).
 
-- Set `dtype="auto"` to load the weights in their saved dtype. Without it, PyTorch loads weights in `torch.float32`, which doubles memory usage if the weights are originally `torch.bfloat16`.
+- Leave `dtype` unset for full fine-tuning. The weights load in their saved dtype (usually `torch.bfloat16`), and [`Trainer`] casts the trainable ones to `torch.float32` before training so the optimizer has fp32 master weights. Pass an explicit `dtype` to keep it, see [Mixed precision training](./mixed_precision_training) for the trade-off.
 
 ```py
 from transformers import AutoModelForCausalLM, TrainingArguments, Trainer
 
 model_name = "Qwen/Qwen3-0.6B"
-model = AutoModelForCausalLM.from_pretrained(model_name, dtype="auto")
+model = AutoModelForCausalLM.from_pretrained(model_name)
 ```
 
 ## Training configuration
