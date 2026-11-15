@@ -1726,6 +1726,8 @@ class Trainer:
         bf16/fp16 parameters of every submodule that `from_pretrained` loaded with the default `dtype` to float32, in
         place, before the optimizer or a resumed checkpoint touches them. Optimizer states follow the parameter
         dtype, so they are float32 too, and with `bf16=True`/`fp16=True` training becomes regular mixed precision.
+        Half-precision buffers are upcast along with the parameters (e.g. BatchNorm running statistics), except in
+        modules that keep frozen half-precision parameters.
 
         Left untouched: models loaded with an explicit `dtype` (including `dtype="auto"`), frozen parameters (e.g. the
         base model under a PEFT adapter), parameters that are not plain tensors (quantized weights, DTensors) or live
@@ -1764,6 +1766,16 @@ class Trainer:
                 "or load the model with `dtype=torch.float32`."
             )
             return
+        # Buffers such as BatchNorm running statistics must follow the parameters they are used with, so they are
+        # upcast too, except in modules that keep frozen half-precision parameters.
+        buffers = [
+            buffer
+            for loaded_module in loaded
+            for module in loaded_module.modules()
+            if not any(not p.requires_grad and p.dtype in half for p in module.parameters(recurse=False))
+            for buffer in module.buffers(recurse=False)
+            if buffer.dtype in half and type(buffer) is torch.Tensor and buffer.device.type != "meta"
+        ]
         num_elements = sum(param.numel() for param in params.values())
         logger.warning_once(
             f"Trainer is casting {len(params)} trainable parameters ({num_elements:,} elements) from half precision to "
@@ -1772,8 +1784,8 @@ class Trainer:
             "optimizer states. Pass `bf16=True` or `fp16=True` for mixed-precision compute. To train in half "
             "precision instead, load the model with an explicit dtype, e.g. `from_pretrained(..., dtype=torch.bfloat16)`."
         )
-        for param in params.values():
-            param.data = param.data.float()
+        for tensor in [*params.values(), *buffers]:
+            tensor.data = tensor.data.float()
 
     def _prepare_for_training(self, max_steps, train_dataloader, resume_from_checkpoint):
         """Wrap model, create optimizer and scheduler, and run accelerator.prepare. Returns (model, train_dataloader)."""

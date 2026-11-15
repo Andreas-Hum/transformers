@@ -47,6 +47,8 @@ from transformers import (
     IntervalStrategy,
     LlamaConfig,
     LlamaForCausalLM,
+    ResNetConfig,
+    ResNetForImageClassification,
     Trainer,
     TrainingArguments,
     default_data_collator,
@@ -215,6 +217,23 @@ class TrainerDefaultDtypeTest(TestCasePlus):
         for (name, param), reference_param in zip(model.named_parameters(), reference.parameters()):
             self.assertEqual(param.dtype, torch.float32, name)
             torch.testing.assert_close(param, reference_param, rtol=0, atol=0, msg=name)
+
+    def test_batchnorm_buffers_follow_parameters(self):
+        # BatchNorm refuses running statistics in another dtype than its weights, so the buffers are upcast too.
+        config = ResNetConfig(embedding_size=8, hidden_sizes=[8, 16], depths=[1, 1], num_labels=2, layer_type="basic")
+        checkpoint = self.get_auto_remove_tmp_dir()
+        torch.manual_seed(0)
+        ResNetForImageClassification(config).to(torch.bfloat16).save_pretrained(checkpoint)
+        torch.manual_seed(0)
+        self.dataset = [{"pixel_values": torch.randn(3, 16, 16), "labels": i % 2} for i in range(8)]
+
+        model = ResNetForImageClassification.from_pretrained(checkpoint)
+        self.train(model)
+        reference = ResNetForImageClassification.from_pretrained(checkpoint, dtype=torch.float32)
+        self.train(reference)
+        reference_state = reference.state_dict()
+        for name, tensor in model.state_dict().items():
+            torch.testing.assert_close(tensor, reference_state[name], rtol=0, atol=0, msg=name)
 
     def test_explicit_half_dtype_is_respected(self):
         checkpoint = self.save_checkpoint()
